@@ -3,6 +3,8 @@
 // https://discord.noverse.dev
 
 #include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
 #include <tlhelp32.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,7 +78,20 @@ static int stage_dll(const wchar_t *src, Scan *scan) {
     CreateDirectoryW(scan->dir, NULL);
     swprintf(scan->dll_name, MAX_PATH, L"riprobe_%lu_%lu.dll", (unsigned long)GetCurrentProcessId(), (unsigned long)GetTickCount());
     swprintf(scan->dll, MAX_PATH, L"%ls\\%ls", scan->dir, scan->dll_name);
-    return CopyFileW(src, scan->dll, FALSE) != 0;
+    if (!CopyFileW(src, scan->dll, FALSE))
+        return 0;
+
+    PSECURITY_DESCRIPTOR sd = NULL;
+    PACL dacl = NULL;
+    BOOL present = FALSE, defaulted = FALSE;
+    DWORD err = ERROR_INVALID_SECURITY_DESCR;
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;;FRFX;;;AC)(A;;FRFX;;;S-1-15-2-2)", SDDL_REVISION_1, &sd, NULL) &&
+        GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted))
+        err = SetNamedSecurityInfoW(scan->dll, SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION, NULL, NULL, dacl, NULL);
+    LocalFree(sd);
+    return err == ERROR_SUCCESS;
 }
 
 static uintptr_t mod_base(DWORD pid, const wchar_t *name) {
