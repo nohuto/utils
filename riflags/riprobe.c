@@ -5,59 +5,46 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include "riprobe.h"
 
-static void dump(FILE *f) {
+static void dump(char *out) {
     UINT count = 0;
     if (GetRegisteredRawInputDevices(NULL, &count, sizeof(RAWINPUTDEVICE)) == (UINT)-1) {
-        fprintf(f, "error=%lu\n", GetLastError());
+        snprintf(out, RIPROBE_OUTPUT_MAX, "error=%lu\n", GetLastError());
         return;
     }
 
     if (!count) {
-        fprintf(f, "none\n");
+        strcpy_s(out, RIPROBE_OUTPUT_MAX, "none\n");
         return;
     }
 
     RAWINPUTDEVICE *rid = (RAWINPUTDEVICE *)calloc(count, sizeof(*rid));
     if (!rid) {
-        fprintf(f, "error=alloc\n");
+        strcpy_s(out, RIPROBE_OUTPUT_MAX, "error=alloc\n");
         return;
     }
 
     if (GetRegisteredRawInputDevices(rid, &count, sizeof(*rid)) == (UINT)-1) {
-        fprintf(f, "error=%lu\n", GetLastError());
+        snprintf(out, RIPROBE_OUTPUT_MAX, "error=%lu\n", GetLastError());
         free(rid);
         return;
     }
 
+    out[0] = '\0';
     for (UINT i = 0; i < count; ++i) {
         int mouse = rid[i].usUsagePage == 1 && rid[i].usUsage == 2;
         int forced = mouse && (rid[i].dwFlags & 0x8000) != 0;
-        if (forced)
-            fprintf(f, "forced=yes\n");
-        else if (mouse)
-            fprintf(f, "mouse=yes\n");
-        else
-            fprintf(f, "raw_other=yes\n");
+        strncat_s(out, RIPROBE_OUTPUT_MAX, forced ? "forced=yes\n" : mouse ? "mouse=yes\n" : "raw_other=yes\n", _TRUNCATE);
     }
     free(rid);
 }
 
-__declspec(dllexport) DWORD WINAPI RawInputProbeDump(LPVOID unused) {
-    (void)unused;
-
-    char temp[MAX_PATH];
-    char path[MAX_PATH];
-    if (!GetTempPathA(sizeof(temp), temp))
+__declspec(dllexport) DWORD WINAPI RawInputProbeDump(LPVOID out) {
+    if (!out)
         return 1;
-
-    snprintf(path, sizeof(path), "%sriflags_%lu.txt", temp, (unsigned long)GetCurrentProcessId());
-
-    FILE *f = NULL;
-    if (fopen_s(&f, path, "w") != 0 || !f)
-        return 2;
-    dump(f);
-    fclose(f);
+    dump((char *)out);
     return 0;
 }
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(msd_test VERSION 0.1.0 LANGUAGES CXX RC)
+project(msd_test VERSION 0.1.1 LANGUAGES CXX RC)
 
 add_executable(msd_test msd_test.cpp msd_test.rc)
 target_compile_features(msd_test PRIVATE cxx_std_17)

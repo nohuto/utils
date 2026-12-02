@@ -17,6 +17,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <wctype.h>
+#include <locale.h>
 
 #define ARRAY_COUNT(a) (sizeof(a) / sizeof((a)[0]))
 #define XHCI_CLASS_ID L"PCI\\CC_0C0330"
@@ -127,16 +129,15 @@ static void print_last_error(const wchar_t *operation, DWORD error)
 
 static bool parse_u64(const wchar_t *text, uint64_t maximum, uint64_t *value)
 {
-    wchar_t *end = NULL;
-    int base = 0;
-    errno = 0;
-    unsigned long long parsed = wcstoull(text, &end, base);
-    if (errno != 0 || end == text || *end != L'\0') {
-        errno = 0;
-        end = NULL;
-        parsed = wcstoull(text, &end, 16);
+    bool hex = text[0] == L'0' && (text[1] == L'x' || text[1] == L'X');
+    const wchar_t *digits = hex ? text + 2 : text;
+    if (!(hex ? iswxdigit(digits[0]) : iswdigit(digits[0]))) {
+        return false;
     }
-    if (errno != 0 || end == text || *end != L'\0' || parsed > maximum) {
+    wchar_t *end = NULL;
+    errno = 0;
+    unsigned long long parsed = wcstoull(digits, &end, hex ? 16 : 10);
+    if (errno != 0 || *end != L'\0' || parsed > maximum) {
         return false;
     }
     *value = (uint64_t)parsed;
@@ -262,11 +263,11 @@ static bool parse_options(int argc, wchar_t **argv, OPTIONS *options)
     return true;
 }
 
-static bool parse_phys_command(int argc, wchar_t **argv, PHYS_COMMAND *command)
+static int parse_phys_command(int argc, wchar_t **argv, PHYS_COMMAND *command)
 {
     memset(command, 0, sizeof(*command));
     if (argc < 2) {
-        return false;
+        return 0;
     }
 
     const wchar_t *name = argv[1];
@@ -281,59 +282,63 @@ static bool parse_phys_command(int argc, wchar_t **argv, PHYS_COMMAND *command)
     } else if (wcscmp(name, L"writeblk") == 0) {
         command->kind = PHYS_WRITE_BLOCK;
     } else {
-        return false;
+        return 0;
     }
 
     uint64_t parsed = 0;
     if (command->kind == PHYS_READ || command->kind == PHYS_WRITE) {
         if (!parse_u64(name, 64, &parsed) || (parsed != 8 && parsed != 16 && parsed != 32 && parsed != 64)) {
             fputws(L"[!] Physical access width must be 8, 16, 32, or 64\n", stderr);
-            return false;
+            return -1;
         }
         command->width = (unsigned)parsed;
         command->size = command->width / 8u;
         int expected = command->kind == PHYS_READ ? 3 : 4;
         if (argc != expected || !parse_u64(argv[2], UINT64_MAX, &command->address)) {
             fputws(L"[!] Invalid physical memory command arguments\n", stderr);
-            return false;
+            return -1;
+        }
+        if (command->address % command->size != 0) {
+            fputws(L"[!] Physical address must be aligned to the access width\n", stderr);
+            return -1;
         }
         if (command->kind == PHYS_WRITE && !parse_u64(argv[3], UINT64_MAX, &command->value)) {
             fputws(L"[!] Invalid physical memory value\n", stderr);
-            return false;
+            return -1;
         }
         if (command->width != 64 && command->value >= (UINT64_C(1) << command->width)) {
             fputws(L"[!] Physical memory value does not fit the selected width\n", stderr);
-            return false;
+            return -1;
         }
     } else if (command->kind == PHYS_READ_BLOCK) {
         if (argc != 4 || !parse_u64(argv[2], UINT64_MAX, &command->address) ||
             !parse_u64(argv[3], 0x100000, &parsed) || parsed == 0) {
             fputws(L"[!] readblk requires ADDRESS and BYTES\n", stderr);
-            return false;
+            return -1;
         }
         command->size = (size_t)parsed;
     } else {
         if (argc < 4 || !parse_u64(argv[2], UINT64_MAX, &command->address)) {
             fputws(L"[!] writeblk requires ADDRESS and at least one BYTE\n", stderr);
-            return false;
+            return -1;
         }
         command->size = (size_t)(argc - 3);
         command->bytes = calloc(command->size, 1);
         if (command->bytes == NULL) {
             fputws(L"[!] Memory allocation failed\n", stderr);
-            return false;
+            return -1;
         }
         for (size_t i = 0; i < command->size; ++i) {
             if (!parse_u64(argv[i + 3], 0xff, &parsed)) {
                 fputws(L"[!] writeblk values must be bytes\n", stderr);
                 free(command->bytes);
                 command->bytes = NULL;
-                return false;
+                return -1;
             }
             command->bytes[i] = (uint8_t)parsed;
         }
     }
-    return true;
+    return 1;
 }
 
 static bool get_executable_directory(wchar_t *directory, size_t count)
@@ -855,6 +860,26 @@ static void hexdump(const uint8_t *bytes, size_t size, uint64_t address)
     }
 }
 
+static uint64_t phys_load(const volatile uint8_t *view, unsigned width)
+{
+    MemoryBarrier();
+    uint64_t value = width == 8 ? *view :
+        width == 16 ? *(const volatile uint16_t *)view :
+        width == 32 ? *(const volatile uint32_t *)view : *(const volatile uint64_t *)view;
+    MemoryBarrier();
+    return value;
+}
+
+static void phys_store(volatile uint8_t *view, unsigned width, uint64_t value)
+{
+    MemoryBarrier();
+    if (width == 8) *view = (uint8_t)value;
+    else if (width == 16) *(volatile uint16_t *)view = (uint16_t)value;
+    else if (width == 32) *(volatile uint32_t *)view = (uint32_t)value;
+    else *(volatile uint64_t *)view = value;
+    MemoryBarrier();
+}
+
 static int execute_phys_command(INPOUT_DRIVER *driver, const PHYS_COMMAND *command)
 {
     PHYSICAL_MAPPING mapping;
@@ -863,21 +888,12 @@ static int execute_phys_command(INPOUT_DRIVER *driver, const PHYS_COMMAND *comma
         return 1;
     }
     if (command->kind == PHYS_READ) {
-        uint64_t value = 0;
-        for (size_t i = 0; i < command->size; ++i) {
-            value |= (uint64_t)mapping.view[i] << (i * 8);
-        }
+        uint64_t value = phys_load(mapping.view, command->width);
         fwprintf(stdout, L"0x%016llX 0x%0*llX\n",
             (unsigned long long)command->address, command->width / 4, (unsigned long long)value);
     } else if (command->kind == PHYS_WRITE) {
-        for (size_t i = 0; i < command->size; ++i) {
-            mapping.view[i] = (uint8_t)(command->value >> (i * 8));
-        }
-        MemoryBarrier();
-        uint64_t readback = 0;
-        for (size_t i = 0; i < command->size; ++i) {
-            readback |= (uint64_t)mapping.view[i] << (i * 8);
-        }
+        phys_store(mapping.view, command->width, command->value);
+        uint64_t readback = phys_load(mapping.view, command->width);
         fwprintf(stdout, L"0x%016llX 0x%0*llX\n",
             (unsigned long long)command->address, command->width / 4, (unsigned long long)readback);
     } else if (command->kind == PHYS_READ_BLOCK) {
@@ -1085,13 +1101,16 @@ static int delete_startup_task(void)
 static void wait_before_exit(bool enabled)
 {
     if (!enabled) return;
-    fputws(L"Press Ctrl+C to exit...", stdout);
+    fputws(L"Press Enter to exit...", stdout);
     fflush(stdout);
-    Sleep(INFINITE);
+    (void)getwchar();
 }
 
 int wmain(int argc, wchar_t **argv)
 {
+    setlocale(LC_ALL, ".UTF-8");
+    SetConsoleOutputCP(CP_UTF8);
+
     if (argc == 1) {
         print_help();
         return 0;
@@ -1102,7 +1121,11 @@ int wmain(int argc, wchar_t **argv)
     }
 
     PHYS_COMMAND phys;
-    bool physical_mode = parse_phys_command(argc, argv, &phys);
+    int phys_result = parse_phys_command(argc, argv, &phys);
+    if (phys_result < 0) {
+        return 1;
+    }
+    bool physical_mode = phys_result > 0;
     OPTIONS options = { 0 };
     if (!physical_mode && !parse_options(argc, argv, &options)) {
         return 1;

@@ -3,8 +3,8 @@
 1 RT_MANIFEST "xhci_imod.manifest"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,1,0,0
- PRODUCTVERSION 0,1,0,0
+ FILEVERSION 0,1,1,0
+ PRODUCTVERSION 0,1,1,0
  FILETYPE VFT_APP
 BEGIN
     BLOCK "StringFileInfo"
@@ -12,12 +12,12 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "nohuto\0"
-            VALUE "FileVersion", "0.1.0.0\0"
+            VALUE "FileVersion", "0.1.1.0\0"
             VALUE "InternalName", "xhci_imod\0"
             VALUE "LegalCopyright", "(C) 2026 nohuto\0"
             VALUE "OriginalFilename", "xhci_imod.exe\0"
             VALUE "ProductName", "xHCI IMOD\0"
-            VALUE "ProductVersion", "0.1.0\0"
+            VALUE "ProductVersion", "0.1.1\0"
         END
     END
     BLOCK "VarFileInfo"

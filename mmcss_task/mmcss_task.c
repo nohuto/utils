@@ -8,6 +8,31 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+typedef struct {
+    LONG exit_status;
+    PVOID teb_base_address;
+    HANDLE unique_process;
+    HANDLE unique_thread;
+    ULONG_PTR affinity_mask;
+    LONG priority;
+    LONG base_priority;
+} thread_basic_information;
+
+typedef LONG (NTAPI *nt_query_information_thread_fn)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+
+static void print_priority(nt_query_information_thread_fn query)
+{
+    thread_basic_information info = { 0 };
+    LONG status = query(GetCurrentThread(), 0, &info, sizeof(info), NULL);
+
+    if (status < 0) {
+        printf("NtQueryInformationThread failed: 0x%08lX\n", (unsigned long)status);
+    } else {
+        printf("Priority: %ld (base %ld)\n", info.priority, info.base_priority);
+    }
+    fflush(stdout);
+}
+
 int main(int argc, char **argv)
 {
     DWORD task_index = 0;
@@ -55,18 +80,32 @@ int main(int argc, char **argv)
         }
     }
 
+    nt_query_information_thread_fn query =
+        (nt_query_information_thread_fn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread");
+    if (!query) {
+        fprintf(stderr, "GetProcAddress(NtQueryInformationThread) failed: %lu\n", GetLastError());
+        AvRevertMmThreadCharacteristics(avrt_handle);
+        return 1;
+    }
+
     wprintf(L"Task: %ls\n", task_name);
+    printf("Task index: %lu\n", task_index);
     if (set_relative) {
         printf("Relative priority: %d\n", relative_priority);
     }
-    fflush(stdout);
+    print_priority(query);
 
     SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
 
+    ULONGLONG next_print = GetTickCount64() + 1000;
     for (;;) {
         spin++;
         if ((spin & 0xFFFFFF) == 0) {
             Sleep(0);
+            if (GetTickCount64() >= next_print) {
+                print_priority(query);
+                next_print += 1000;
+            }
         }
     }
 }

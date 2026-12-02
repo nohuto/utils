@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(query_hwsch VERSION 0.1.0 LANGUAGES C RC)
+project(query_hwsch VERSION 0.1.1 LANGUAGES C RC)
 
 add_executable(query_hwsch query_hwsch.c query_hwsch.rc)
 

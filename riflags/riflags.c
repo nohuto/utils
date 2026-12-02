@@ -7,14 +7,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <wchar.h>
+#include "riprobe.h"
 
 #define WORKERS 16
-#define TIMEOUT_MS 5000
-#define DUMP_MAX 8192
+#define LOAD_TIMEOUT_MS 3000
+#define DUMP_TIMEOUT_MS 5000
 
 typedef enum State {
     OK,
     DENIED,
+    WOW64,
     LOAD_FAIL,
     LOAD_TIMEOUT,
     DUMP_FAIL,
@@ -28,16 +31,18 @@ typedef struct Proc {
     State state;
     char name[MAX_PATH];
     char result[48];
-    char dump[DUMP_MAX];
+    char dump[RIPROBE_OUTPUT_MAX];
 } Proc;
 
 typedef struct Scan {
     Proc *items;
     LONG count;
     LONG next;
-    char dll[MAX_PATH];
+    DWORD skipped;
+    uintptr_t dump_rva;
+    wchar_t dir[MAX_PATH];
+    wchar_t dll[MAX_PATH];
     wchar_t dll_name[MAX_PATH];
-    char temp[MAX_PATH];
 } Scan;
 
 static int has(const char *s, const char *needle) {
@@ -50,45 +55,28 @@ static void wait_before_close(void) {
     getchar();
 }
 
-static int exe_dir(char *out, DWORD out_len) {
-    DWORD len = GetModuleFileNameA(NULL, out, out_len);
+static int exe_dir(wchar_t *out, DWORD out_len) {
+    DWORD len = GetModuleFileNameW(NULL, out, out_len);
     if (!len || len >= out_len)
         return 0;
-    while (len && out[len - 1] != '\\' && out[len - 1] != '/')
+    while (len && out[len - 1] != L'\\' && out[len - 1] != L'/')
         --len;
     if (!len)
         return 0;
-    out[len] = '\0';
+    out[len] = L'\0';
     return 1;
 }
 
-static int stage_dll(const char *src, char *dst, DWORD dst_len, wchar_t *name, DWORD name_len) {
-    char program_data[MAX_PATH];
-    if (!GetEnvironmentVariableA("ProgramData", program_data, sizeof(program_data))) {
-        strcpy_s(dst, dst_len, src);
-        MultiByteToWideChar(CP_UTF8, 0, "riprobe.dll", -1, name, name_len);
-        return 1;
-    }
-
-    char dir[MAX_PATH];
-    snprintf(dir, sizeof(dir), "%s\\riflags", program_data);
-    CreateDirectoryA(dir, NULL);
-    snprintf(dst, dst_len, "%s\\riprobe_%lu_%lu.dll", dir, (unsigned long)GetCurrentProcessId(), (unsigned long)GetTickCount());
-
-    const char *base = strrchr(dst, '\\');
-    base = base ? base + 1 : dst;
-    MultiByteToWideChar(CP_UTF8, 0, base, -1, name, name_len);
-    return CopyFileA(src, dst, FALSE) != 0;
-}
-
-static int read_file(const char *path, char *out, size_t out_len) {
-    FILE *f = NULL;
-    if (fopen_s(&f, path, "rb") != 0 || !f)
+static int stage_dll(const wchar_t *src, Scan *scan) {
+    wchar_t program_data[MAX_PATH];
+    if (!GetEnvironmentVariableW(L"ProgramData", program_data, MAX_PATH))
         return 0;
-    size_t n = fread(out, 1, out_len - 1, f);
-    out[n] = '\0';
-    fclose(f);
-    return 1;
+
+    swprintf(scan->dir, MAX_PATH, L"%ls\\riflags", program_data);
+    CreateDirectoryW(scan->dir, NULL);
+    swprintf(scan->dll_name, MAX_PATH, L"riprobe_%lu_%lu.dll", (unsigned long)GetCurrentProcessId(), (unsigned long)GetTickCount());
+    swprintf(scan->dll, MAX_PATH, L"%ls\\%ls", scan->dir, scan->dll_name);
+    return CopyFileW(src, scan->dll, FALSE) != 0;
 }
 
 static uintptr_t mod_base(DWORD pid, const wchar_t *name) {
@@ -113,7 +101,7 @@ static uintptr_t mod_base(DWORD pid, const wchar_t *name) {
 }
 
 static int remote_free(HANDLE proc, DWORD pid, uintptr_t remote_mod) {
-    uintptr_t local_k32 = (uintptr_t)GetModuleHandleA("kernel32.dll");
+    uintptr_t local_k32 = (uintptr_t)GetModuleHandleW(L"kernel32.dll");
     uintptr_t local_free = (uintptr_t)GetProcAddress((HMODULE)local_k32, "FreeLibrary");
     uintptr_t remote_k32 = mod_base(pid, L"kernel32.dll");
     if (!local_k32 || !local_free || !remote_k32)
@@ -138,6 +126,7 @@ static void set_result(Proc *p) {
     if (p->state != OK) {
         switch (p->state) {
         case DENIED: strcpy_s(p->result, sizeof(p->result), "denied"); break;
+        case WOW64: strcpy_s(p->result, sizeof(p->result), "wow64"); break;
         case LOAD_FAIL: strcpy_s(p->result, sizeof(p->result), "load_fail"); break;
         case LOAD_TIMEOUT: strcpy_s(p->result, sizeof(p->result), "load_timeout"); break;
         case DUMP_FAIL: strcpy_s(p->result, sizeof(p->result), "dump_fail"); break;
@@ -160,21 +149,46 @@ static void set_result(Proc *p) {
     }
 }
 
-static State inspect(Proc *p, const Scan *scan) {
-    char out_path[MAX_PATH];
-    snprintf(out_path, sizeof(out_path), "%sriflags_%lu.txt", scan->temp, (unsigned long)p->pid);
-    DeleteFileA(out_path);
-
-    HMODULE local_dll = LoadLibraryA(scan->dll);
-    FARPROC local_dump = local_dll ? GetProcAddress(local_dll, "RawInputProbeDump") : NULL;
-    uintptr_t dump_rva = local_dump ? (uintptr_t)local_dump - (uintptr_t)local_dll : 0;
-    if (!dump_rva) {
-        if (local_dll)
-            FreeLibrary(local_dll);
-        return FAIL;
+static State dump_remote(Proc *p, const Scan *scan, HANDLE proc, uintptr_t remote_dll) {
+    void *remote_out = VirtualAllocEx(proc, NULL, RIPROBE_OUTPUT_MAX, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!remote_out) {
+        p->err = GetLastError();
+        return DUMP_FAIL;
     }
-    FreeLibrary(local_dll);
 
+    HANDLE dump = CreateRemoteThread(
+        proc,
+        NULL,
+        0,
+        (LPTHREAD_START_ROUTINE)(remote_dll + scan->dump_rva),
+        remote_out,
+        0,
+        NULL);
+    if (!dump) {
+        p->err = GetLastError();
+        VirtualFreeEx(proc, remote_out, 0, MEM_RELEASE);
+        return DUMP_FAIL;
+    }
+
+    if (WaitForSingleObject(dump, DUMP_TIMEOUT_MS) != WAIT_OBJECT_0) {
+        p->err = WAIT_TIMEOUT;
+        CloseHandle(dump);
+        return DUMP_TIMEOUT;
+    }
+
+    DWORD exit_code = 1;
+    GetExitCodeThread(dump, &exit_code);
+    CloseHandle(dump);
+    State state = exit_code == 0 && ReadProcessMemory(proc, remote_out, p->dump, sizeof(p->dump), NULL) ? OK : DUMP_FAIL;
+    if (state != OK)
+        p->err = exit_code ? exit_code : GetLastError();
+    p->dump[sizeof(p->dump) - 1] = '\0';
+    VirtualFreeEx(proc, remote_out, 0, MEM_RELEASE);
+    remote_free(proc, p->pid, remote_dll);
+    return state;
+}
+
+static State inspect(Proc *p, const Scan *scan) {
     HANDLE proc = OpenProcess(
         PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
         PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
@@ -185,7 +199,14 @@ static State inspect(Proc *p, const Scan *scan) {
         return p->err == ERROR_ACCESS_DENIED ? DENIED : FAIL;
     }
 
-    SIZE_T dll_len = strlen(scan->dll) + 1;
+    USHORT process_machine = IMAGE_FILE_MACHINE_UNKNOWN;
+    USHORT native_machine = IMAGE_FILE_MACHINE_UNKNOWN;
+    if (IsWow64Process2(proc, &process_machine, &native_machine) && process_machine != IMAGE_FILE_MACHINE_UNKNOWN) {
+        CloseHandle(proc);
+        return WOW64;
+    }
+
+    SIZE_T dll_len = (wcslen(scan->dll) + 1) * sizeof(wchar_t);
     void *remote_path = VirtualAllocEx(proc, NULL, dll_len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!remote_path || !WriteProcessMemory(proc, remote_path, scan->dll, dll_len, NULL)) {
         p->err = GetLastError();
@@ -196,7 +217,7 @@ static State inspect(Proc *p, const Scan *scan) {
     }
 
     LPTHREAD_START_ROUTINE load_library =
-        (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleA("kernel32.dll"), "LoadLibraryA");
+        (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
     HANDLE load = CreateRemoteThread(proc, NULL, 0, load_library, remote_path, 0, NULL);
     if (!load) {
         p->err = GetLastError();
@@ -205,18 +226,18 @@ static State inspect(Proc *p, const Scan *scan) {
         return FAIL;
     }
 
-    DWORD wait = WaitForSingleObject(load, TIMEOUT_MS < 3000 ? TIMEOUT_MS : 3000);
-    VirtualFreeEx(proc, remote_path, 0, MEM_RELEASE);
-    if (wait != WAIT_OBJECT_0) {
+    if (WaitForSingleObject(load, LOAD_TIMEOUT_MS) != WAIT_OBJECT_0) {
         p->err = WAIT_TIMEOUT;
         CloseHandle(load);
         CloseHandle(proc);
         return LOAD_TIMEOUT;
     }
+    VirtualFreeEx(proc, remote_path, 0, MEM_RELEASE);
 
     DWORD exit_code = 0;
-    if (!GetExitCodeThread(load, &exit_code) || !exit_code) {
-        p->err = GetLastError();
+    BOOL got_exit = GetExitCodeThread(load, &exit_code);
+    if (!got_exit || !exit_code) {
+        p->err = got_exit ? 0 : GetLastError();
         CloseHandle(load);
         CloseHandle(proc);
         return LOAD_FAIL;
@@ -224,45 +245,9 @@ static State inspect(Proc *p, const Scan *scan) {
     CloseHandle(load);
 
     uintptr_t remote_dll = mod_base(p->pid, scan->dll_name);
-    if (!remote_dll) {
-        CloseHandle(proc);
-        return LOAD_FAIL;
-    }
-
-    HANDLE dump = CreateRemoteThread(
-        proc,
-        NULL,
-        0,
-        (LPTHREAD_START_ROUTINE)(remote_dll + dump_rva),
-        NULL,
-        0,
-        NULL);
-    if (!dump) {
-        p->err = GetLastError();
-        remote_free(proc, p->pid, remote_dll);
-        CloseHandle(proc);
-        return DUMP_FAIL;
-    }
-
-    DWORD slept = 0;
-    while (slept < TIMEOUT_MS) {
-        if (GetFileAttributesA(out_path) != INVALID_FILE_ATTRIBUTES) {
-            WaitForSingleObject(dump, 1000);
-            CloseHandle(dump);
-            read_file(out_path, p->dump, sizeof(p->dump));
-            remote_free(proc, p->pid, remote_dll);
-            CloseHandle(proc);
-            return OK;
-        }
-        Sleep(50);
-        slept += 50;
-    }
-
-    p->err = WAIT_TIMEOUT;
-    CloseHandle(dump);
-    remote_free(proc, p->pid, remote_dll);
+    State state = remote_dll ? dump_remote(p, scan, proc, remote_dll) : LOAD_FAIL;
     CloseHandle(proc);
-    return DUMP_TIMEOUT;
+    return state;
 }
 
 static DWORD WINAPI worker(void *arg) {
@@ -277,7 +262,11 @@ static DWORD WINAPI worker(void *arg) {
     }
 }
 
-static int list_procs(Proc **out, LONG *out_count) {
+static int list_procs(Scan *scan) {
+    DWORD session = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session))
+        return 0;
+
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE)
         return 0;
@@ -291,8 +280,13 @@ static int list_procs(Proc **out, LONG *out_count) {
 
     if (items && Process32FirstW(snap, &pe)) {
         do {
+            DWORD proc_session = 0;
             if (pe.th32ProcessID == 0)
                 continue;
+            if (!ProcessIdToSessionId(pe.th32ProcessID, &proc_session) || proc_session != session) {
+                ++scan->skipped;
+                continue;
+            }
             if (count == cap) {
                 cap *= 2;
                 Proc *next = (Proc *)realloc(items, cap * sizeof(*items));
@@ -311,8 +305,8 @@ static int list_procs(Proc **out, LONG *out_count) {
     }
 
     CloseHandle(snap);
-    *out = items;
-    *out_count = (LONG)count;
+    scan->items = items;
+    scan->count = (LONG)count;
     return items != NULL;
 }
 
@@ -326,20 +320,24 @@ static int cmp_proc(const void *a, const void *b) {
 }
 
 static int prepare(Scan *scan) {
-    char dir[MAX_PATH];
-    char src[MAX_PATH];
+    wchar_t src[MAX_PATH];
     ZeroMemory(scan, sizeof(*scan));
 
-    if (!exe_dir(dir, sizeof(dir)))
+    if (!exe_dir(src, MAX_PATH) || wcscat_s(src, MAX_PATH, L"riprobe.dll") != 0 || !stage_dll(src, scan))
         return 0;
-    snprintf(src, sizeof(src), "%sriprobe.dll", dir);
-    if (GetFileAttributesA(src) == INVALID_FILE_ATTRIBUTES)
-        return 0;
-    if (!stage_dll(src, scan->dll, sizeof(scan->dll), scan->dll_name, MAX_PATH))
-        return 0;
-    if (!GetTempPathA(sizeof(scan->temp), scan->temp))
-        return 0;
-    return 1;
+
+    HMODULE local_dll = LoadLibraryW(scan->dll);
+    FARPROC local_dump = local_dll ? GetProcAddress(local_dll, "RawInputProbeDump") : NULL;
+    scan->dump_rva = local_dump ? (uintptr_t)local_dump - (uintptr_t)local_dll : 0;
+    if (local_dll)
+        FreeLibrary(local_dll);
+    return scan->dump_rva != 0;
+}
+
+static void cleanup(const Scan *scan) {
+    if (!DeleteFileW(scan->dll))
+        MoveFileExW(scan->dll, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+    RemoveDirectoryW(scan->dir);
 }
 
 static void print_one(const Proc *p) {
@@ -351,20 +349,23 @@ static void print_one(const Proc *p) {
 
 static int run_scan(void) {
     Scan scan;
-    if (!prepare(&scan) || !list_procs(&scan.items, &scan.count)) {
+    if (!prepare(&scan) || !list_procs(&scan)) {
         printf("setup failed\n");
+        if (scan.dll[0])
+            cleanup(&scan);
         return 2;
     }
 
     DWORD threads = WORKERS;
-    if (threads < 1)
-        threads = 1;
-    if (threads > 64)
-        threads = 64;
     if (threads > (DWORD)scan.count)
         threads = (DWORD)scan.count;
 
     HANDLE *pool = (HANDLE *)calloc(threads, sizeof(*pool));
+    if (!pool) {
+        printf("setup failed\n");
+        cleanup(&scan);
+        return 2;
+    }
     for (DWORD i = 0; i < threads; ++i)
         pool[i] = CreateThread(NULL, 0, worker, &scan, 0, NULL);
     WaitForMultipleObjects(threads, pool, TRUE, INFINITE);
@@ -379,12 +380,14 @@ static int run_scan(void) {
     for (LONG i = 0; i < scan.count; ++i) {
         print_one(&scan.items[i]);
     }
+    printf("\n%lu processes outside this session skipped\n", (unsigned long)scan.skipped);
     free(scan.items);
-    DeleteFileA(scan.dll);
+    cleanup(&scan);
     return 0;
 }
 
 int main(void) {
+    SetConsoleOutputCP(CP_UTF8);
     int rc = run_scan();
     wait_before_close();
     return rc;

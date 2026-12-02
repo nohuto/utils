@@ -8,6 +8,7 @@
 #include <winternl.h>
 #include <stdio.h>
 #include <wchar.h>
+#include <locale.h>
 
 #ifndef NT_SUCCESS
 #define NT_SUCCESS(Status) (((NTSTATUS)(Status)) >= 0)
@@ -124,8 +125,6 @@ typedef struct _COUNTS {
     ULONG NtHeapLfh;
     ULONG NtHeapLookaside;
     ULONG SegmentHeap;
-    ULONG SegmentHeapLfh;
-    ULONG SegmentHeapLookaside;
     ULONG Unknown;
 } COUNTS;
 
@@ -263,9 +262,9 @@ static void HeapTypeText(ULONG signature, UCHAR frontEnd, WCHAR* buffer, size_t 
     else
         wcscpy_s(buffer, count, L"Unknown");
 
-    if (frontEnd == 1)
+    if (signature == RTL_HEAP_SIGNATURE_LOCAL && frontEnd == 1)
         wcscat_s(buffer, count, L" (Lookaside)");
-    else if (frontEnd == 2)
+    else if (signature == RTL_HEAP_SIGNATURE_LOCAL && frontEnd == 2)
         wcscat_s(buffer, count, L" (LFH)");
 }
 
@@ -292,12 +291,7 @@ static void AddTypeCount(COUNTS* counts, ULONG signature, UCHAR frontEnd)
         else
             ++counts->NtHeap;
     } else if (signature == RTL_HEAP_SEGMENT_SIGNATURE_LOCAL) {
-        if (frontEnd == 2)
-            ++counts->SegmentHeapLfh;
-        else if (frontEnd == 1)
-            ++counts->SegmentHeapLookaside;
-        else
-            ++counts->SegmentHeap;
+        ++counts->SegmentHeap;
     } else {
         ++counts->Unknown;
     }
@@ -321,8 +315,10 @@ static void HandleHeap(
     WCHAR typeText[64];
     WCHAR flagsText[512];
 
-    ReadHeapSignature(processHandle, baseAddress, wow64, &signature);
-    ReadHeapFrontEndType(processHandle, baseAddress, wow64, &frontEnd);
+    // front end byte is a _HEAP field
+    // segment heap has other data at that offset
+    if (ReadHeapSignature(processHandle, baseAddress, wow64, &signature) && signature == RTL_HEAP_SIGNATURE_LOCAL)
+        ReadHeapFrontEndType(processHandle, baseAddress, wow64, &frontEnd);
     AddTypeCount(counts, signature, frontEnd);
 
     if (!showHeaps)
@@ -365,7 +361,7 @@ static void QueryOneProcess(
 
         status = rtl->RtlQueryProcessDebugInformation(
             (HANDLE)(ULONG_PTR)pid,
-            RTL_QUERY_PROCESS_HEAP_SUMMARY | RTL_QUERY_PROCESS_HEAP_ENTRIES | RTL_QUERY_PROCESS_NONINVASIVE,
+            RTL_QUERY_PROCESS_HEAP_SUMMARY | RTL_QUERY_PROCESS_NONINVASIVE | (showHeaps ? RTL_QUERY_PROCESS_HEAP_ENTRIES : 0),
             debugBuffer);
 
         if (NT_SUCCESS(status) || status != (NTSTATUS)0xC0000017L)
@@ -442,10 +438,6 @@ static void PrintSummary(const COUNTS* counts)
         wprintf(L"NT Heap (Lookaside): %lu\n", counts->NtHeapLookaside);
     if (counts->SegmentHeap)
         wprintf(L"Segment Heap: %lu\n", counts->SegmentHeap);
-    if (counts->SegmentHeapLfh)
-        wprintf(L"Segment Heap (LFH): %lu\n", counts->SegmentHeapLfh);
-    if (counts->SegmentHeapLookaside)
-        wprintf(L"Segment Heap (Lookaside): %lu\n", counts->SegmentHeapLookaside);
     if (counts->Unknown)
         wprintf(L"Unknown: %lu\n", counts->Unknown);
 }
@@ -471,6 +463,9 @@ int wmain(int argc, WCHAR** argv)
         }
     }
 
+    setlocale(LC_ALL, ".UTF-8");
+    SetConsoleOutputCP(CP_UTF8);
+
     ZeroMemory(&rtl, sizeof(rtl));
     ZeroMemory(&counts, sizeof(counts));
 
@@ -492,6 +487,7 @@ int wmain(int argc, WCHAR** argv)
 
     EnableDebugPrivilege();
 
+    // RtlQueryProcessHeapInformation commits 0x58 per heap on 22000, 0x60 (HeapTag) on 22621
     build = QueryBuildNumber(&rtl);
     useV2 = build > 22000;
 

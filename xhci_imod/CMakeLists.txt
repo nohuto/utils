@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(xhci_imod VERSION 0.1.0 LANGUAGES C RC)
+project(xhci_imod VERSION 0.1.1 LANGUAGES C RC)
 
 add_executable(xhci_imod xhci_imod.c xhci_imod.rc)
 target_compile_features(xhci_imod PRIVATE c_std_11)

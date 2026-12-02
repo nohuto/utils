@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <wchar.h>
 #include <stdlib.h>
+#include <locale.h>
 
 #define WNF_RM_GAME_MODE_ACTIVE 0x41C6033FA3BC1075ULL
 #define WNF_SEB_GAME_MODE       0x41840B3EA3BDD875ULL
@@ -41,27 +42,23 @@ static int InitNt(void)
     return 1;
 }
 
-static int QueryWnf(unsigned long long state, void *buffer, unsigned long *bufferSize, LONG *status)
-{
-    unsigned long changeStamp = 0;
-    unsigned long long stateName = state;
-
-    *status = NtQueryWnfStateDataPtr(&stateName, NULL, NULL, &changeStamp, buffer, bufferSize);
-    return *status >= 0;
-}
-
-static int QueryWnfU32(unsigned long long state, unsigned long *value, LONG *status)
+static unsigned long PrintWnfU32(const char *name, unsigned long long state)
 {
     unsigned char buffer[8] = { 0 };
     unsigned long bufferSize = sizeof(buffer);
+    unsigned long changeStamp = 0;
+    unsigned long value = 0;
+    LONG status = NtQueryWnfStateDataPtr(&state, NULL, NULL, &changeStamp, buffer, &bufferSize);
 
-    if (!QueryWnf(state, buffer, &bufferSize, status) || bufferSize < sizeof(*value)) {
-        *value = 0;
+    if (status < 0) {
+        printf("%sQueryStatus=0x%08lX\n", name, (unsigned long)status);
         return 0;
     }
-
-    *value = *(unsigned long *)buffer;
-    return 1;
+    if (bufferSize >= sizeof(value)) {
+        value = *(unsigned long *)buffer;
+    }
+    printf("%s=%lu\n", name, value);
+    return value;
 }
 
 static void PrintTimestamp(void)
@@ -74,31 +71,28 @@ static void PrintTimestamp(void)
 
 static void PrintCpuSets(HANDLE process)
 {
-    ULONG required = 0;
-    ULONG cpuSets[256] = { 0 };
+    ULONG count = 0;
+    ULONG *cpuSets = NULL;
 
-    if (!GetProcessDefaultCpuSets(process, cpuSets, (ULONG)(sizeof(cpuSets) / sizeof(cpuSets[0])), &required)) {
+    if (!GetProcessDefaultCpuSets(process, NULL, 0, &count) && GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
         printf("DefaultCpuSetsQueryError=%lu\n", GetLastError());
         return;
     }
-
-    printf("DefaultCpuSetCount=%lu\n", required);
-    if (required == 0) {
+    if (count && (!(cpuSets = malloc(count * sizeof(*cpuSets))) || !GetProcessDefaultCpuSets(process, cpuSets, count, &count))) {
+        printf("DefaultCpuSetsQueryError=%lu\n", cpuSets ? GetLastError() : ERROR_NOT_ENOUGH_MEMORY);
+        free(cpuSets);
         return;
     }
 
-    printf("DefaultCpuSetIDs=");
-    ULONG printed = required;
-    if (printed > (ULONG)(sizeof(cpuSets) / sizeof(cpuSets[0]))) {
-        printed = (ULONG)(sizeof(cpuSets) / sizeof(cpuSets[0]));
+    printf("DefaultCpuSetCount=%lu\n", count);
+    if (count) {
+        printf("DefaultCpuSetIDs=");
+        for (ULONG i = 0; i < count; ++i) {
+            printf("%s%lu", i ? "," : "", cpuSets[i]);
+        }
+        printf("\n");
     }
-    for (ULONG i = 0; i < printed; ++i) {
-        printf("%s%lu", i ? "," : "", cpuSets[i]);
-    }
-    if (required > printed) {
-        printf(",...");
-    }
-    printf("\n");
+    free(cpuSets);
 }
 
 static void PrintProcess(unsigned long pid)
@@ -156,27 +150,15 @@ static void PrintUsage(const wchar_t *exe)
 
 static void PrintState(unsigned long targetPid)
 {
-    LONG status = 0;
-    unsigned long pid = 0;
-    unsigned long powerLow = 0;
-
     PrintTimestamp();
     PrintForegroundPid();
 
-    if (QueryWnfU32(WNF_RM_GAME_MODE_ACTIVE, &pid, &status)) {
-        printf("GameModeActivePid=%lu\n", pid);
-        if (pid) {
-            PrintProcess(pid);
-        }
-    } else {
-        printf("GameModeActiveQueryStatus=0x%08lX\n", (unsigned long)status);
+    unsigned long pid = PrintWnfU32("GameModeActivePid", WNF_RM_GAME_MODE_ACTIVE);
+    if (pid) {
+        PrintProcess(pid);
     }
 
-    if (QueryWnfU32(WNF_SEB_GAME_MODE, &powerLow, &status)) {
-        printf("PowerProfileLowValue=%lu\n", powerLow);
-    } else {
-        printf("PowerProfileLowValue=0\n");
-    }
+    PrintWnfU32("PowerProfileLowValue", WNF_SEB_GAME_MODE);
 
     if (targetPid) {
         printf("TargetPid=%lu\n", targetPid);
@@ -208,6 +190,9 @@ int wmain(int argc, wchar_t **argv)
     if (!InitNt()) {
         return 1;
     }
+
+    setlocale(LC_ALL, ".UTF-8");
+    SetConsoleOutputCP(CP_UTF8);
 
     for (;;) {
         PrintState(targetPid);
