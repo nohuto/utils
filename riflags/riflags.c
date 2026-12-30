@@ -381,10 +381,17 @@ static int run_scan(void) {
         cleanup(&scan);
         return 2;
     }
-    for (DWORD i = 0; i < threads; ++i)
-        pool[i] = CreateThread(NULL, 0, worker, &scan, 0, NULL);
-    WaitForMultipleObjects(threads, pool, TRUE, INFINITE);
-    for (DWORD i = 0; i < threads; ++i)
+    DWORD started = 0;
+    while (started < threads && (pool[started] = CreateThread(NULL, 0, worker, &scan, 0, NULL)) != NULL)
+        ++started;
+    if (!started) {
+        printf("setup failed\n");
+        free(pool);
+        cleanup(&scan);
+        return 2;
+    }
+    WaitForMultipleObjects(started, pool, TRUE, INFINITE);
+    for (DWORD i = 0; i < started; ++i)
         CloseHandle(pool[i]);
     free(pool);
 
