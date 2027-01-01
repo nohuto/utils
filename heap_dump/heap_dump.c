@@ -458,7 +458,7 @@ int wmain(int argc, WCHAR** argv)
         if (wcscmp(argv[i], L"--heaps") == 0) {
             showHeaps = TRUE;
         } else {
-            fwprintf(stderr, L"Unknown argument: %ls\n", argv[i]);
+            fwprintf(stderr, L"Usage: heap_dump [--heaps]\n");
             return 1;
         }
     }

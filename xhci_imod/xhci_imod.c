@@ -1140,6 +1140,7 @@ int wmain(int argc, wchar_t **argv)
     }
     if (!resolve_driver_path(&options)) {
         free(phys.bytes);
+        wait_before_exit(options.no_exit);
         return 1;
     }
 
@@ -1147,6 +1148,7 @@ int wmain(int argc, wchar_t **argv)
     if (!driver_open(&driver, options.driver_path, options.verbose)) {
         driver_close(&driver);
         free(phys.bytes);
+        wait_before_exit(options.no_exit);
         return 1;
     }
 

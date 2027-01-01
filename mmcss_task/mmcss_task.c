@@ -42,8 +42,8 @@ int main(int argc, char **argv)
     int relative_priority = 0;
     volatile unsigned long long spin = 0;
 
-    if (argc > 3) {
-        fprintf(stderr, "Invalid arguments\n");
+    if (argc > 3 || (argc >= 2 && argv[1][0] == '-')) {
+        fprintf(stderr, "Usage: mmcss_task [task_name] [relative_priority -2 to 2]\n");
         return 2;
     }
 
